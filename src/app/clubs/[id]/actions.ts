@@ -4,6 +4,7 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/utils/supabase/server";
 import { balanceTeams } from "@/lib/teams";
+import { validateResult, type ResultPlayer } from "@/lib/result";
 
 const FORMATS = ["5v5", "6v6", "7v7", "8v8", "11v11"];
 const DEFAULT_RATING = 5; // jugadores aún sin suficientes votos
@@ -117,10 +118,9 @@ export async function generateTeams(formData: FormData) {
   revalidatePath(path);
 }
 
-function intField(formData: FormData, key: string): number {
-  const value = parseInt(text(formData, key), 10);
-  if (!Number.isFinite(value)) return 0;
-  return Math.min(99, Math.max(0, value));
+function num(formData: FormData, key: string): number {
+  const raw = text(formData, key);
+  return raw === "" ? 0 : Number(raw);
 }
 
 export async function saveResult(formData: FormData) {
@@ -129,35 +129,124 @@ export async function saveResult(formData: FormData) {
   const path = matchPath(clubId, matchId);
   const supabase = await createClient();
 
+  const { data: match } = await supabase
+    .from("matches")
+    .select("id")
+    .eq("id", matchId)
+    .eq("club_id", clubId)
+    .maybeSingle();
+  if (!match) fail(path, "No se encontró el partido.");
+
+  const [{ data: confirmed, error }, { data: clubPlayers }] = await Promise.all([
+    supabase
+      .from("match_players")
+      .select("player_id, team")
+      .eq("match_id", matchId)
+      .eq("attendance", "yes")
+      .not("team", "is", null),
+    supabase.from("players").select("id, name").eq("club_id", clubId),
+  ]);
+  if (error) fail(path, error.message);
+
+  const nameById = new Map((clubPlayers ?? []).map((p) => [p.id as string, p.name as string]));
+  const players: ResultPlayer[] = (confirmed ?? []).map((row) => ({
+    id: row.player_id as string,
+    name: nameById.get(row.player_id as string) ?? "Jugador",
+    team: row.team as "A" | "B",
+    goals: num(formData, `goals_${row.player_id}`),
+    assists: num(formData, `assists_${row.player_id}`),
+  }));
+
+  const scoreA = num(formData, "scoreA");
+  const scoreB = num(formData, "scoreB");
+
+  // La validación que cuenta: el formulario avisa, pero el servidor decide.
+  const problems = validateResult({ scoreA, scoreB, players });
+  if (problems.length > 0) fail(path, problems.join(" "));
+
   const { error: matchError } = await supabase
     .from("matches")
-    .update({
-      status: "played",
-      score_a: intField(formData, "scoreA"),
-      score_b: intField(formData, "scoreB"),
-    })
+    .update({ status: "played", score_a: scoreA, score_b: scoreB })
     .eq("id", matchId)
     .eq("club_id", clubId);
   if (matchError) fail(path, matchError.message);
 
-  const { data: confirmed, error } = await supabase
+  for (const player of players) {
+    const { error: statsError } = await supabase
+      .from("match_players")
+      .update({ goals: player.goals, assists: player.assists })
+      .eq("match_id", matchId)
+      .eq("player_id", player.id);
+    if (statsError) fail(path, statsError.message);
+  }
+
+  revalidatePath(path);
+  revalidatePath(`/clubs/${clubId}`);
+}
+
+export async function saveRatings(formData: FormData) {
+  const clubId = text(formData, "clubId");
+  const matchId = text(formData, "matchId");
+  const path = matchPath(clubId, matchId);
+  const supabase = await createClient();
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) redirect("/login");
+
+  const { data: match } = await supabase
+    .from("matches")
+    .select("status")
+    .eq("id", matchId)
+    .eq("club_id", clubId)
+    .maybeSingle();
+  if (!match) fail(path, "No se encontró el partido.");
+  if (match.status !== "played") fail(path, "Solo se puede valorar cuando el partido ya se jugó.");
+
+  const { data: me } = await supabase
+    .from("players")
+    .select("id")
+    .eq("club_id", clubId)
+    .eq("user_id", user.id)
+    .maybeSingle();
+  if (!me) fail(path, "No eres jugador de este club.");
+
+  const { data: participants, error } = await supabase
     .from("match_players")
     .select("player_id")
     .eq("match_id", matchId)
     .eq("attendance", "yes");
   if (error) fail(path, error.message);
 
-  for (const row of confirmed ?? []) {
-    const playerId = row.player_id as string;
-    const { error: statsError } = await supabase
-      .from("match_players")
-      .update({
-        goals: intField(formData, `goals_${playerId}`),
-        assists: intField(formData, `assists_${playerId}`),
-      })
+  const playedIds = new Set((participants ?? []).map((p) => p.player_id as string));
+  if (!playedIds.has(me.id)) fail(path, "Solo quienes jugaron el partido pueden valorar.");
+
+  for (const ratedId of playedIds) {
+    if (ratedId === me.id) continue;
+    const raw = text(formData, `rating_${ratedId}`);
+    if (raw === "") continue;
+
+    const score = Number(raw);
+    if (!Number.isInteger(score) || score < 1 || score > 10) {
+      fail(path, "Las valoraciones van de 1 a 10.");
+    }
+
+    const { data: updated, error: updateError } = await supabase
+      .from("ratings")
+      .update({ score })
       .eq("match_id", matchId)
-      .eq("player_id", playerId);
-    if (statsError) fail(path, statsError.message);
+      .eq("rater_id", me.id)
+      .eq("rated_id", ratedId)
+      .select("id");
+    if (updateError) fail(path, updateError.message);
+
+    if (!updated || updated.length === 0) {
+      const { error: insertError } = await supabase
+        .from("ratings")
+        .insert({ match_id: matchId, rater_id: me.id, rated_id: ratedId, score });
+      if (insertError) fail(path, insertError.message);
+    }
   }
 
   revalidatePath(path);
