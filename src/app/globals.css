@@ -3,6 +3,13 @@
 :root {
   --background: #0b1f14;
   --foreground: #f1f5f2;
+  /* Controles nativos (selector, calendario) en modo oscuro */
+  color-scheme: dark;
+}
+
+select option {
+  background: #12301f;
+  color: #f1f5f2;
 }
 
 body {
