@@ -18,4 +18,6 @@
 - [ ] Insignias y rachas
 
 ## Modelo de datos inicial
-`clubs`, `players`, `matches`, `match_attendance`, `match_stats`, `ratings`
+Ver `supabase/migrations/0001_init.sql`:
+`clubs`, `club_members`, `players`, `matches`, `match_players` (asistencia, equipo, goles y asistencias) y `ratings`.
+Las valoraciones son anónimas: cada jugador solo ve las que dio, y el promedio se expone en la vista `player_rating_summary` (mínimo 3 votos).
