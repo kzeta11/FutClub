@@ -117,6 +117,53 @@ export async function generateTeams(formData: FormData) {
   revalidatePath(path);
 }
 
+function intField(formData: FormData, key: string): number {
+  const value = parseInt(text(formData, key), 10);
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(99, Math.max(0, value));
+}
+
+export async function saveResult(formData: FormData) {
+  const clubId = text(formData, "clubId");
+  const matchId = text(formData, "matchId");
+  const path = matchPath(clubId, matchId);
+  const supabase = await createClient();
+
+  const { error: matchError } = await supabase
+    .from("matches")
+    .update({
+      status: "played",
+      score_a: intField(formData, "scoreA"),
+      score_b: intField(formData, "scoreB"),
+    })
+    .eq("id", matchId)
+    .eq("club_id", clubId);
+  if (matchError) fail(path, matchError.message);
+
+  const { data: confirmed, error } = await supabase
+    .from("match_players")
+    .select("player_id")
+    .eq("match_id", matchId)
+    .eq("attendance", "yes");
+  if (error) fail(path, error.message);
+
+  for (const row of confirmed ?? []) {
+    const playerId = row.player_id as string;
+    const { error: statsError } = await supabase
+      .from("match_players")
+      .update({
+        goals: intField(formData, `goals_${playerId}`),
+        assists: intField(formData, `assists_${playerId}`),
+      })
+      .eq("match_id", matchId)
+      .eq("player_id", playerId);
+    if (statsError) fail(path, statsError.message);
+  }
+
+  revalidatePath(path);
+  revalidatePath(`/clubs/${clubId}`);
+}
+
 export async function setTeam(formData: FormData) {
   const clubId = text(formData, "clubId");
   const matchId = text(formData, "matchId");
